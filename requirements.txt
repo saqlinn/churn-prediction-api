@@ -4,3 +4,4 @@ pandas
 joblib
 python-multipart
 openpyxl
+scikit-learn==1.7.2

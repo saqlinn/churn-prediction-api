@@ -3,8 +3,19 @@ import pandas as pd
 import joblib
 from io import BytesIO
 from fastapi.responses import StreamingResponse
+from fastapi.middleware.cors import CORSMiddleware
+
 
 app = FastAPI(title="Customer Churn Prediction API")
+
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["*"],  # Allow all origins (safe for demo projects)
+    allow_credentials=True,
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
+
 
 import os
 import joblib

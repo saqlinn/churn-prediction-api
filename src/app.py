@@ -1,3 +1,4 @@
+import io
 from fastapi import FastAPI, UploadFile, File
 import pandas as pd
 import joblib
@@ -65,7 +66,36 @@ async def predict(file: UploadFile = File(...)):
     df["Churn_Probability"] = probs
     df["Risk_Level"] = [risk(p) for p in probs]
 
-    # Create Excel file in memory
+    return {
+        "total_customers": len(df),
+        "high_risk": int((df["Risk_Level"] == "High").sum()),
+        "medium_risk": int((df["Risk_Level"] == "Medium").sum()),
+        "low_risk": int((df["Risk_Level"] == "Low").sum()),
+        "data": df.to_dict(orient="records")
+    }
+
+@app.post("/download")
+async def download(file: UploadFile = File(...)):
+    df = pd.read_csv(file.file)
+
+    X = preprocess(df)
+    probs = model.predict_proba(X)[:, 1]
+
+    prob_series = pd.Series(probs)
+    low = prob_series.quantile(0.40)
+    high = prob_series.quantile(0.75)
+
+    def risk(p):
+        if p < low:
+            return "Low"
+        elif p < high:
+            return "Medium"
+        else:
+            return "High"
+
+    df["Churn_Probability"] = probs
+    df["Risk_Level"] = [risk(p) for p in probs]
+
     output = BytesIO()
     df.to_excel(output, index=False)
     output.seek(0)
@@ -75,3 +105,4 @@ async def predict(file: UploadFile = File(...)):
         media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
         headers={"Content-Disposition": "attachment; filename=churn_predictions.xlsx"}
     )
+

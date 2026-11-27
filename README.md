@@ -112,7 +112,7 @@ pip install -r requirements.txt
 
 ### 4. Run the API
 
-If your FastAPI application file is `src/main.py`:
+If your FastAPI application file is `src/app.py`:
 
 ```bash
 uvicorn src.main:app --reload
@@ -213,10 +213,8 @@ The backend API is deployed using **Render**.
 Production API URL:
 
 ```text
-https://YOUR-RENDER-SERVICE.onrender.com
+https://dashboard.render.com/web/srv-d5qg0s1r0fns73die7lg
 ```
-
-Replace this placeholder with your actual deployed API URL.
 
 ## 🔮 Future Improvements
 

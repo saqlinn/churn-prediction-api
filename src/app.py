@@ -1,29 +1,23 @@
-import os
-import zipfile
-from io import BytesIO
-from pathlib import Path
+from __future__ import annotations
 
-import joblib
+import os
+from io import BytesIO
+
 import numpy as np
 import pandas as pd
-from fastapi import FastAPI, File, HTTPException, UploadFile
+from fastapi import FastAPI, File, Request, UploadFile
 from fastapi.encoders import jsonable_encoder
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import StreamingResponse
-from pandas.errors import EmptyDataError, ParserError
-from xlrd.biffh import XLRDError
+from fastapi.responses import JSONResponse, StreamingResponse
 
-from src.preprocessing import normalize_columns, prepare_features
+from src.dataset_validator import (
+    DatasetValidationError,
+    read_customer_file,
+    validate_prediction_dataset,
+)
+from src.model_registry import ModelRegistry
+from src.schema_mapper import KNOWN_SCHEMAS, SchemaDefinition, prepare_mapped_features
 
-
-BASE_DIR = Path(__file__).resolve().parents[1]
-MODEL_PATH = BASE_DIR / "models" / "churn_model.pkl"
-MODEL_ARTIFACT = joblib.load(MODEL_PATH)
-model = MODEL_ARTIFACT["pipeline"]
-FEATURE_COLUMNS = MODEL_ARTIFACT["feature_columns"]
-NUMERIC_FEATURES = MODEL_ARTIFACT["numeric_features"]
-CATEGORICAL_FEATURES = MODEL_ARTIFACT["categorical_features"]
-CHURN_THRESHOLD = float(MODEL_ARTIFACT["churn_threshold"])
 
 LOW_RISK_MAX = 0.30
 HIGH_RISK_MIN = 0.60
@@ -33,57 +27,32 @@ if not 0 <= LOW_RISK_MAX < HIGH_RISK_MIN <= 1:
     raise RuntimeError("Risk classification thresholds must satisfy 0 <= low < high <= 1.")
 
 app = FastAPI(title="Customer Churn Prediction API")
+model_registry = ModelRegistry()
 
 configured_origins = os.getenv(
     "CORS_ORIGINS",
     "http://localhost:3000,http://127.0.0.1:3000,"
-    "http://localhost:5173,http://127.0.0.1:5173",
+    "http://localhost:5173,http://127.0.0.1:5173,"
+    "https://churn-guard-final.vercel.app",
 )
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=[origin.strip() for origin in configured_origins.split(",") if origin.strip()],
+    allow_origins=[origin.strip().rstrip("/") for origin in configured_origins.split(",") if origin.strip()],
     allow_credentials=True,
     allow_methods=["GET", "POST", "OPTIONS"],
     allow_headers=["*"],
 )
 
 
-def read_customer_file(file: UploadFile) -> pd.DataFrame:
-    filename = file.filename or ""
-    extension = Path(filename).suffix.lower()
-    if extension not in {".csv", ".xlsx", ".xls"}:
-        raise HTTPException(
-            status_code=400,
-            detail="Unsupported file format. Upload a .csv, .xlsx, or .xls file.",
-        )
-
-    try:
-        if extension == ".csv":
-            dataframe = pd.read_csv(file.file)
-        else:
-            engine = "xlrd" if extension == ".xls" else "openpyxl"
-            dataframe = pd.read_excel(file.file, engine=engine)
-    except (
-        EmptyDataError,
-        ParserError,
-        UnicodeDecodeError,
-        ValueError,
-        OSError,
-        zipfile.BadZipFile,
-        XLRDError,
-    ) as exc:
-        raise HTTPException(
-            status_code=400,
-            detail=f"Unable to read the uploaded {extension} file. Check that it is valid and not empty.",
-        ) from exc
-
-    if dataframe.empty:
-        raise HTTPException(status_code=422, detail="The uploaded file contains no customer rows.")
-
-    try:
-        return normalize_columns(dataframe)
-    except ValueError as exc:
-        raise HTTPException(status_code=422, detail=str(exc)) from exc
+@app.exception_handler(DatasetValidationError)
+async def dataset_validation_error_handler(
+    _request: Request,
+    exception: DatasetValidationError,
+) -> JSONResponse:
+    return JSONResponse(
+        status_code=exception.status_code,
+        content=jsonable_encoder(exception.as_response()),
+    )
 
 
 def classify_risk(probability: float) -> str:
@@ -96,23 +65,45 @@ def classify_risk(probability: float) -> str:
     return "High"
 
 
-def predict_customers(dataframe: pd.DataFrame) -> dict:
-    try:
-        features = prepare_features(
-            dataframe,
-            feature_columns=FEATURE_COLUMNS,
-            numeric_features=NUMERIC_FEATURES,
-            categorical_features=CATEGORICAL_FEATURES,
-        )
-    except ValueError as exc:
-        raise HTTPException(status_code=422, detail=str(exc)) from exc
+def _schema_for(schema_id: str) -> SchemaDefinition:
+    if schema_id in KNOWN_SCHEMAS:
+        return KNOWN_SCHEMAS[schema_id]
+    for schema in model_registry.active_schema_definitions():
+        if schema.schema_id == schema_id:
+            return schema
+    raise RuntimeError(f"No schema definition is available for active model '{schema_id}'.")
 
-    classes = list(model.classes_)
+
+def predict_customers(dataframe: pd.DataFrame) -> dict:
+    validated = validate_prediction_dataset(
+        dataframe,
+        registered_schemas=model_registry.all_schema_definitions(),
+        active_schema_ids=model_registry.active_schema_ids(),
+    )
+    detection = validated["detection"]
+    schema_id = detection["dataset_type"]
+    schema = _schema_for(schema_id)
+    artifact, model_metadata = model_registry.load_active(schema_id)
+    try:
+        features = prepare_mapped_features(dataframe, schema, validated["mapping"])
+    except ValueError as exc:
+        raise DatasetValidationError(
+            str(exc),
+            code="invalid_feature_values",
+            extra={"detection": detection},
+        ) from exc
+
+    pipeline = artifact["pipeline"]
+    classes = list(pipeline.classes_)
     if 1 not in classes:
         raise RuntimeError("The loaded model does not expose the churn class (1).")
-    probabilities = model.predict_proba(features)[:, classes.index(1)]
+    probabilities = pipeline.predict_proba(features)[:, classes.index(1)]
     risk_levels = [classify_risk(float(probability)) for probability in probabilities]
-    churn_predictions = ["Yes" if probability >= CHURN_THRESHOLD else "No" for probability in probabilities]
+    threshold = float(model_metadata.get("decision_threshold", artifact["churn_threshold"]))
+    churn_predictions = [
+        "Yes" if probability >= threshold else "No"
+        for probability in probabilities
+    ]
 
     results = dataframe.copy()
     results["Churn_Probability"] = probabilities
@@ -127,6 +118,12 @@ def predict_customers(dataframe: pd.DataFrame) -> dict:
         "medium_risk": risk_levels.count("Medium"),
         "low_risk": risk_levels.count("Low"),
         "data": records,
+        "dataset_type": schema_id,
+        "model_version": model_metadata["version"],
+        "detection": {
+            "confidence": detection["confidence"],
+            "explanation": detection["explanation"],
+        },
         "results_dataframe": results,
     }
 
@@ -152,4 +149,3 @@ async def download(file: UploadFile = File(...)) -> StreamingResponse:
         media_type=EXCEL_MEDIA_TYPE,
         headers={"Content-Disposition": "attachment; filename=churn_predictions.xlsx"},
     )
-

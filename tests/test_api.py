@@ -143,7 +143,18 @@ class PredictionApiTests(TestCase):
                 "Access-Control-Request-Method": "POST",
             },
         )
+        deployed = self.client.options(
+            "/predict",
+            headers={
+                "Origin": "https://churn-guard-final.vercel.app",
+                "Access-Control-Request-Method": "POST",
+            },
+        )
         self.assertEqual(local.headers["access-control-allow-origin"], "http://localhost:3000")
+        self.assertEqual(
+            deployed.headers["access-control-allow-origin"],
+            "https://churn-guard-final.vercel.app",
+        )
         self.assertNotIn("access-control-allow-origin", unconfigured.headers)
 
     def test_risk_boundaries_are_fixed(self) -> None:
